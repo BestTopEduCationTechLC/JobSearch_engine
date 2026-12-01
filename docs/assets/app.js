@@ -1,576 +1,359 @@
-// Shared logic for the JobSpy Search static site: Supabase auth (username +
-// password, no GitHub login), server-stored saved jobs (Postgres + Row Level
-// Security), boolean search parsing, triggering the scraper workflow via a
-// Supabase Edge Function, and client-side PDF export.
+// Shared browser application for the Singapore-locked job search site.
+// This file contains only public Supabase configuration. API/JWKS/service secrets
+// must remain in the backend deployment environment.
 (function (global) {
   "use strict";
 
-  // Add the optional corporate refresh stylesheet on every page that uses this
-  // shared application script. Keep the existing stylesheet as a fallback.
-  const corporateStyles = document.createElement("link");
-  corporateStyles.rel = "stylesheet";
-  corporateStyles.href = "assets/corporate.css";
-  document.head.appendChild(corporateStyles);
-
-  // Fill these in from your Supabase project (Project Settings -> API).
-  // The anon key is safe to expose in a public frontend — Row Level Security
-  // on the saved_jobs table is what actually restricts access per user.
   const SUPABASE_URL = "https://ppfimahwbeonujaamkqb.supabase.co";
   const SUPABASE_ANON_KEY = "sb_publishable__TOlhrEVghi0bm3QCxHzdA_T97h2GV1";
-
+  const API_BASE_URL = String(global.JOBSEARCH_API_URL || "http://localhost:8000").replace(/\/$/, "");
   const supabase = global.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-
-  // ---------- Auth (username + password; a real, confirmed email is required) ----------
-  // Sign-up collects a real email address and Supabase sends a confirmation
-  // link to it — the account cannot log in until that link is clicked
-  // (Supabase's standard "Confirm email" flow, left ON). Users sign in with
-  // that email + password. The chosen username is only a display name, stored
-  // in user_metadata.username and shown in the top bar.
-  const USERNAME_RE = /^[a-zA-Z0-9_.-]{3,32}$/;
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-  async function getUser() {
-    const { data: { session } } = await supabase.auth.getSession();
-    return session ? sessionToUser(session) : null;
-  }
-
-  function sessionToUser(session) {
-    const meta = session.user.user_metadata || {};
-    return {
-      id: session.user.id,
-      username: meta.username || (session.user.email || "").split("@")[0] || "User",
-      email: session.user.email,
-    };
-  }
-
-  function normalizeUsername(username) {
-    return String(username || "").trim().toLowerCase();
-  }
-
-  function validateUsername(username) {
-    if (!USERNAME_RE.test(normalizeUsername(username))) {
-      return "Username must be 3-32 characters: letters, numbers, . _ or - only.";
-    }
-    return null;
-  }
-
-  // Used at sign-in only: just enough to give a clear inline error for an
-  // empty submission instead of a confusing round-trip to Supabase. Sign-in
-  // deliberately never re-checks an existing password against the rules
-  // below — an account created before PASSWORD_RULES existed (or before a
-  // rule was added) must keep working with the password it already has.
-  function validatePassword(password) {
-    if (!password) return "Enter your password.";
-    return null;
-  }
-
-  // The rules enforced whenever a password is being *set* (sign-up, or
-  // choosing a new one from a reset link) — shown to the user as a live
-  // checklist (see login.html / reset-password.html) and enforced here so
-  // the same rules apply regardless of whether the user reads the checklist.
+  const USERNAME_RE = /^[a-zA-Z0-9_.-]{3,32}$/;
   const PASSWORD_RULES = [
     { key: "length", label: "At least 10 characters", test: (p) => p.length >= 10 },
     { key: "uppercase", label: "At least one uppercase letter (A-Z)", test: (p) => /[A-Z]/.test(p) },
     { key: "lowercase", label: "At least one lowercase letter (a-z)", test: (p) => /[a-z]/.test(p) },
   ];
 
+  function escapeHtml(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  function normalizeUsername(value) { return String(value || "").trim().toLowerCase(); }
   function checkPasswordRules(password) {
-    const pw = String(password || "");
-    return PASSWORD_RULES.map((rule) => ({ key: rule.key, label: rule.label, met: rule.test(pw) }));
+    const value = String(password || "");
+    return PASSWORD_RULES.map((rule) => ({ key: rule.key, label: rule.label, met: rule.test(value) }));
   }
-
   function validateNewPassword(password) {
-    if (checkPasswordRules(password).some((rule) => !rule.met)) {
-      return "Password does not meet all the requirements listed below.";
-    }
-    return null;
+    return checkPasswordRules(password).every((rule) => rule.met) ? null : "Password does not meet all the requirements listed below.";
   }
-
+  async function getSession() {
+    const { data, error } = await supabase.auth.getSession();
+    if (error) throw error;
+    return data.session;
+  }
+  async function getUser() {
+    const session = await getSession();
+    if (!session) return null;
+    const meta = session.user.user_metadata || {};
+    return { id: session.user.id, username: meta.username || (session.user.email || "").split("@")[0] || "User", email: session.user.email };
+  }
   async function signUp(username, email, password) {
-    const err = validateUsername(username) || validateNewPassword(password);
-    if (err) throw new Error(err);
-    const trimmedEmail = String(email || "").trim();
-    if (!EMAIL_RE.test(trimmedEmail)) throw new Error("Enter a valid email address.");
-    const { data, error } = await supabase.auth.signUp({
-      email: trimmedEmail,
-      password,
-      options: {
-        data: { username: normalizeUsername(username) },
-        emailRedirectTo: location.origin + location.pathname.replace(/[^/]*$/, "index.html"),
-      },
-    });
-    if (error) {
-      if (/already registered|already exists/i.test(error.message)) {
-        throw new Error("An account with that email already exists. Try signing in instead.");
-      }
-      throw new Error(error.message);
-    }
-    // Supabase's anti-enumeration behavior: signing up again with an email
-    // that's already registered returns 200 OK with no error, but the
-    // returned user has an empty identities array instead of a new one —
-    // that's the only signal a duplicate happened. Without checking this,
-    // re-signing-up with an existing (even unconfirmed) email silently
-    // looks like success ("check your inbox") when no new email was sent.
-    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-      throw new Error("An account with that email already exists. Try signing in instead.");
-    }
-    // With "Confirm email" on, signUp() does not return an active session —
-    // the account exists but can't sign in until the emailed link is clicked.
+    const cleanName = normalizeUsername(username);
+    if (!USERNAME_RE.test(cleanName)) throw new Error("Username must be 3-32 characters: letters, numbers, . _ or - only.");
+    if (!EMAIL_RE.test(String(email || "").trim())) throw new Error("Enter a valid email address.");
+    const passwordError = validateNewPassword(password);
+    if (passwordError) throw new Error(passwordError);
+    const { data, error } = await supabase.auth.signUp({ email: String(email).trim(), password, options: { data: { username: cleanName }, emailRedirectTo: location.origin + location.pathname.replace(/[^/]*$/, "index.html") } });
+    if (error) throw new Error(error.message);
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) throw new Error("An account with that email already exists. Try signing in instead.");
     return { needsConfirmation: !data.session };
   }
-
-  // Signs in with email + password. There is no username lookup: a public
-  // "username -> email" function would reveal any account's email address.
   async function signIn(email, password) {
-    const trimmedEmail = String(email || "").trim();
-    if (!EMAIL_RE.test(trimmedEmail)) throw new Error("Enter the email address you signed up with.");
-    const err = validatePassword(password);
-    if (err) throw new Error(err);
-    const { error } = await supabase.auth.signInWithPassword({ email: trimmedEmail, password });
+    if (!EMAIL_RE.test(String(email || "").trim())) throw new Error("Enter the email address you signed up with.");
+    if (!password) throw new Error("Enter your password.");
+    const { error } = await supabase.auth.signInWithPassword({ email: String(email).trim(), password });
     if (error) {
-      if (/confirm/i.test(error.message)) {
-        throw new Error("Please confirm your email first — check the inbox you signed up with.");
-      }
-      // Same message for an unknown email and a wrong password, so the form
-      // never reveals which emails have accounts.
-      if (/invalid login credentials/i.test(error.message)) {
-        throw new Error("Incorrect email or password.");
-      }
+      if (/confirm/i.test(error.message)) throw new Error("Please confirm your email first — check the inbox you signed up with.");
+      if (/invalid login credentials/i.test(error.message)) throw new Error("Incorrect email or password.");
       throw new Error(error.message);
     }
   }
-
-  async function logout() {
-    await supabase.auth.signOut();
-    location.reload();
-  }
-
-  // ---------- Forgot password ----------
-  // Asks Supabase to email a recovery link to the address typed in. That link
-  // lands on reset-password.html with a recovery token in the URL, which
-  // Supabase's client picks up automatically and turns into a temporary
-  // session (see reset-password.html) used only to call updatePassword() below.
+  async function logout() { await supabase.auth.signOut(); location.reload(); }
   async function requestPasswordReset(email) {
-    const trimmedEmail = String(email || "").trim();
-    if (!EMAIL_RE.test(trimmedEmail)) throw new Error("Enter a valid email address.");
-    // Callers always show one generic message, so the form never reveals
-    // whether an account exists for that email.
-    const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
-      redirectTo: location.origin + location.pathname.replace(/[^/]*$/, "reset-password.html"),
-    });
+    if (!EMAIL_RE.test(String(email || "").trim())) throw new Error("Enter a valid email address.");
+    const { error } = await supabase.auth.resetPasswordForEmail(String(email).trim(), { redirectTo: location.origin + location.pathname.replace(/[^/]*$/, "reset-password.html") });
     if (error) throw new Error(error.message);
   }
-
-  async function updatePassword(newPassword) {
-    const err = validateNewPassword(newPassword);
-    if (err) throw new Error(err);
-    const { error } = await supabase.auth.updateUser({ password: newPassword });
+  async function updatePassword(password) {
+    const validation = validateNewPassword(password);
+    if (validation) throw new Error(validation);
+    const { error } = await supabase.auth.updateUser({ password });
     if (error) throw new Error(error.message);
   }
-
-  // ---------- Changing the account's email later ----------
-  // Uses Supabase's own secure-email-change flow: it sends a confirmation
-  // link to the new address and only swaps it in once clicked; sign-in then
-  // uses the new address.
   async function getEmailStatus() {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return null;
-    return { current: user.email || null, pending: user.new_email || null };
+    const { data, error } = await supabase.auth.getUser();
+    if (error) throw error;
+    return data.user ? { current: data.user.email || null, pending: data.user.new_email || null } : null;
   }
-
   async function updateContactEmail(email) {
-    if (!EMAIL_RE.test(email)) throw new Error("Enter a valid email address.");
-    const { error } = await supabase.auth.updateUser(
-      { email },
-      { emailRedirectTo: location.origin + location.pathname.replace(/[^/]*$/, "personal.html") }
-    );
+    if (!EMAIL_RE.test(String(email || "").trim())) throw new Error("Enter a valid email address.");
+    const { error } = await supabase.auth.updateUser({ email: String(email).trim() }, { emailRedirectTo: location.origin + location.pathname.replace(/[^/]*$/, "personal.html") });
     if (error) throw new Error(error.message);
   }
-
-  // ---------- Saved jobs (server-stored via Supabase, per signed-in user) ----------
-  async function getSavedJobs() {
-    const { data, error } = await supabase
-      .from("saved_jobs")
-      .select("id:job_id, title, company, location, job_url, job_type, site, date_posted, description")
-      .order("saved_at", { ascending: false });
-    if (error) throw error;
-    return data || [];
-  }
-
-  async function saveJobs(jobs) {
-    const rows = jobs.map((j) => ({
-      job_id: j.id,
-      title: j.title || null,
-      company: j.company || null,
-      location: j.location || null,
-      job_url: j.job_url || null,
-      job_type: j.job_type || null,
-      site: j.site || null,
-      date_posted: j.date_posted || null,
-      description: j.description || null,
-    }));
-    const { error } = await supabase.from("saved_jobs").upsert(rows, { onConflict: "user_id,job_id" });
-    if (error) throw error;
-  }
-
-  async function removeSavedJob(jobId) {
-    const { error } = await supabase.from("saved_jobs").delete().eq("job_id", jobId);
-    if (error) throw error;
-  }
-
-  // ---------- Private per-user search runs ----------
-  // Each "Run New Search" creates its own row here first; the GitHub Actions
-  // workflow writes that run's results into search_results (via a service
-  // role key, bypassing RLS) instead of the one shared docs/data/jobs.json —
-  // so one user's search never overwrites or leaks into another's results.
-  async function createSearchRun({ searchTerm, location: loc, params }) {
-    const { data, error } = await supabase
-      .from("search_runs")
-      .insert({ search_term: searchTerm, location: loc, params })
-      .select()
-      .single();
-    if (error) throw error;
-    return data;
-  }
-
-  async function getSearchRun(runId) {
-    const { data, error } = await supabase.from("search_runs").select("*").eq("id", runId).single();
-    if (error) throw error;
-    return data;
-  }
-
-  async function listSearchRuns() {
-    const { data, error } = await supabase
-      .from("search_runs")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(20);
-    if (error) throw error;
-    return data || [];
-  }
-
-  async function getSearchResults(runId) {
-    const { data, error } = await supabase
-      .from("search_results")
-      .select("id:job_id, title, company, location, job_url, job_type, site, date_posted, description")
-      .eq("run_id", runId);
-    if (error) throw error;
-    return data || [];
-  }
-
-  // Polls a run's status until it leaves "pending"/"running", calling
-  // onUpdate(run) after every check. Returns a function to stop polling early.
-  function pollSearchRun(runId, onUpdate, intervalMs) {
-    let stopped = false;
-    (async function tick() {
-      while (!stopped) {
-        let run;
-        try {
-          run = await getSearchRun(runId);
-        } catch (err) {
-          onUpdate(null, err);
-          return;
-        }
-        onUpdate(run, null);
-        if (run.status === "completed" || run.status === "failed") return;
-        await new Promise((r) => setTimeout(r, intervalMs || 5000));
-      }
-    })();
-    return () => { stopped = true; };
-  }
-
-  // ---------- Recurring (daily/weekly) per-user scrapes ----------
-  // Entirely separate storage from saved_jobs and from the one-off
-  // search_runs/search_results above: a schedule is a standing request kept
-  // running by scraper/run_scheduled_searches.py (via
-  // .github/workflows/scheduled-scrapes.yml, hourly, service-role key), and
-  // its results live only in scheduled_search_results.
-  async function createScheduledSearch({ frequency, searchTerm, location: loc, params }) {
-    const { data, error } = await supabase
-      .from("scheduled_searches")
-      .insert({ frequency, search_term: searchTerm, location: loc, params })
-      .select()
-      .single();
-    if (error) throw error;
-    return data;
-  }
-
-  async function listScheduledSearches() {
-    const { data, error } = await supabase
-      .from("scheduled_searches")
-      .select("*")
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    return data || [];
-  }
-
-  async function setScheduledSearchActive(scheduleId, isActive) {
-    const { error } = await supabase
-      .from("scheduled_searches")
-      .update({ is_active: isActive })
-      .eq("id", scheduleId);
-    if (error) throw error;
-  }
-
-  async function deleteScheduledSearch(scheduleId) {
-    const { error } = await supabase.from("scheduled_searches").delete().eq("id", scheduleId);
-    if (error) throw error;
-  }
-
-  async function getScheduledSearchResults(scheduleId) {
-    const { data, error } = await supabase
-      .from("scheduled_search_results")
-      .select("id:job_id, title, company, location, job_url, job_type, site, date_posted, description, run_at")
-      .eq("schedule_id", scheduleId)
-      .order("run_at", { ascending: false });
-    if (error) throw error;
-    return data || [];
-  }
-
-  // ---------- Trigger a new scrape ----------
-  // Calls a Supabase Edge Function that holds one GitHub bot token
-  // server-side, so signed-in users never need a token of their own.
-  async function dispatchScrape(inputs, runId) {
-    const { data, error } = await supabase.functions.invoke("trigger-scrape", { body: { inputs, run_id: runId } });
-    if (error) throw new Error(error.message || "Failed to trigger scrape");
-    if (data && data.error) throw new Error(data.error);
-  }
-
-  // ---------- Boolean search parsing (AND / OR / NOT) ----------
-  // The search bar accepts AND / OR / NOT (plus quoted phrases and parentheses).
-  // This is resolved HERE, client-side, before anything reaches the scraper:
-  //  - buildPredicate() gives an exact boolean filter over already-scraped jobs.
-  //  - toScraperTerm() rewrites the same query into JobSpy/Indeed's own syntax
-  //    (implicit AND via spaces, "-word" for NOT, OR kept as-is) so the raw
-  //    AND/OR/NOT keywords never get passed into the scraper directly.
-  function tokenize(input) {
-    const spaced = String(input || "").replace(/([()])/g, " $1 ");
-    return spaced.match(/"[^"]*"|\S+/g) || [];
-  }
-
-  function stripQuotes(tok) {
-    return tok.replace(/^"|"$/g, "");
-  }
-
-  function parseBooleanQuery(input) {
-    const tokens = tokenize(input);
-    let pos = 0;
-    const peek = () => tokens[pos];
-    const next = () => tokens[pos++];
-
-    function parseExpr() {
-      let node = parseTerm();
-      while (peek() && String(peek()).toUpperCase() === "OR") {
-        next();
-        node = { type: "OR", left: node, right: parseTerm() };
-      }
-      return node;
-    }
-
-    function parseTerm() {
-      let node = parseFactor();
-      while (peek() && peek() !== ")" && String(peek()).toUpperCase() !== "OR") {
-        if (String(peek()).toUpperCase() === "AND") next();
-        node = { type: "AND", left: node, right: parseFactor() };
-      }
-      return node;
-    }
-
-    function parseFactor() {
-      const tok = peek();
-      if (!tok) return { type: "TRUE" };
-      if (String(tok).toUpperCase() === "NOT") {
-        next();
-        return { type: "NOT", node: parseFactor() };
-      }
-      if (tok === "(") {
-        next();
-        const inner = parseExpr();
-        if (peek() === ")") next();
-        return inner;
-      }
-      next();
-      return { type: "TERM", value: stripQuotes(tok).toLowerCase() };
-    }
-
-    const ast = tokens.length ? parseExpr() : { type: "TRUE" };
-
-    function evaluate(node, haystack) {
-      switch (node.type) {
-        case "TERM": return haystack.includes(node.value);
-        case "AND": return evaluate(node.left, haystack) && evaluate(node.right, haystack);
-        case "OR": return evaluate(node.left, haystack) || evaluate(node.right, haystack);
-        case "NOT": return !evaluate(node.node, haystack);
-        default: return true;
-      }
-    }
-
-    return {
-      matches(text) { return evaluate(ast, String(text || "").toLowerCase()); },
-    };
-  }
-
-  function buildPredicate(input, fieldsFn) {
-    const query = parseBooleanQuery(input);
-    return function (job) {
-      if (!input || !input.trim()) return true;
-      return query.matches(fieldsFn(job));
-    };
-  }
-
-  function toScraperTerm(input) {
-    const tokens = tokenize(input);
-    const out = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      const upper = String(tok).toUpperCase();
-      if (upper === "AND" || tok === "(" || tok === ")") continue;
-      if (upper === "NOT") {
-        const nextTok = tokens[i + 1];
-        if (nextTok && nextTok !== "(") {
-          out.push("-" + stripQuotes(nextTok));
-          i++;
-        }
-        continue;
-      }
-      out.push(stripQuotes(tok));
-    }
-    return out.join(" ").trim();
-  }
-
-  // ---------- PDF export ----------
-  // Uses jsPDF (loaded separately via <script> tag on the page). Exports the
-  // given jobs as a simple PDF, optionally including the full description.
-  function exportJobsToPdf(jobs, options) {
-    const includeDescription = !!(options && options.includeDescription);
-    const jsPDFCtor = global.jspdf && global.jspdf.jsPDF;
-    if (!jsPDFCtor) {
-      global.alert("PDF library failed to load. Check your connection and try again.");
-      return;
-    }
-    const doc = new jsPDFCtor({ unit: "pt", format: "a4" });
-    const marginLeft = 40;
-    const maxWidth = 515;
-    const pageHeight = doc.internal.pageSize.getHeight();
-    let y = 48;
-
-    doc.setFontSize(16);
-    doc.setFont(undefined, "bold");
-    doc.text(`JobSpy export (${jobs.length} job${jobs.length === 1 ? "" : "s"})`, marginLeft, y);
-    y += 26;
-
-    jobs.forEach((job, idx) => {
-      if (y > pageHeight - 90) { doc.addPage(); y = 48; }
-
-      doc.setFontSize(13);
-      doc.setFont(undefined, "bold");
-      doc.text(doc.splitTextToSize(job.title || "Untitled", maxWidth), marginLeft, y);
-      y += 18;
-
-      doc.setFontSize(10.5);
-      doc.setFont(undefined, "normal");
-      doc.text(`${job.company || "Unknown company"} · ${job.location || ""}`, marginLeft, y);
-      y += 14;
-
-      const tags = [job.site, job.job_type, job.date_posted].filter(Boolean).join("  |  ");
-      if (tags) { doc.text(tags, marginLeft, y); y += 14; }
-
-      if (job.job_url) {
-        doc.setTextColor(37, 99, 235);
-        doc.textWithLink(job.job_url, marginLeft, y, { url: job.job_url });
-        doc.setTextColor(0, 0, 0);
-        y += 14;
-      }
-
-      if (includeDescription && job.description) {
-        y += 4;
-        const lines = doc.splitTextToSize(job.description, maxWidth);
-        for (const line of lines) {
-          if (y > pageHeight - 60) { doc.addPage(); y = 48; }
-          doc.text(line, marginLeft, y);
-          y += 13;
-        }
-      }
-
-      y += 14;
-      if (idx < jobs.length - 1) {
-        doc.setDrawColor(220);
-        doc.line(marginLeft, y - 8, marginLeft + maxWidth, y - 8);
-      }
-    });
-
-    doc.save(`jobspy-export-${Date.now()}.pdf`);
-  }
-
-  // ---------- Shared nav ----------
-  // Sign-in/sign-up/sign-out all live on login.html now (no popup modal).
-  // The nav's auth button either signs the user out inline, or sends them to
-  // login.html with a redirect back to the current page.
-  async function renderNav(activePage) {
-    const container = document.getElementById("topnav");
-    if (!container) return;
-    const user = await getUser();
-    const link = (href, label, key) =>
-      `<a class="navlink${activePage === key ? " active" : ""}" href="${href}">${label}</a>`;
-    const help = `<a href="contact.html"${activePage === "contact" ? ' class="active"' : ""}>Help</a>`;
-    const account = user
-      ? `Hello, <strong>${escapeHtml(user.username)}</strong> | <a href="#" id="navAuthBtn">Sign Out</a> | ${help}`
-      : `<a href="login.html">Sign Up</a> | <a href="login.html">Log In</a> | ${help}`;
-    container.innerHTML = `
-      <div class="inner">
-        <div class="visitor-counter" aria-label="Website visitor count">Visitors: <strong id="visitorCount">Loading…</strong></div>
-        <div class="yt-top">
-          <a class="yt-logo" href="index.html" aria-label="Besttop Career Intelligence home">Besttop<span class="yt-logo-box">Careers</span></a>
-          <span class="yt-tagline">Career Intelligence</span>
-          <span class="yt-account">${account}</span>
-        </div>
-        <div class="yt-tabs">
-          ${link("index.html", "Search", "index")}
-          ${link("personal.html", "My Saved Jobs", "personal")}
-          ${link("scheduled.html", "Scheduled Searches", "scheduled")}
-        </div>
-      </div>`;
-    const authBtn = document.getElementById("navAuthBtn");
-    if (authBtn) authBtn.addEventListener("click", (e) => { e.preventDefault(); logout(); });
-
-    // Aggregate page views through CounterAPI. The counter is public and does
-    // not receive account or search data; if unavailable, show a clear fallback.
-    const visitorCount = document.getElementById("visitorCount");
-    fetch("https://api.counterapi.dev/v1/besttop-jobsearch-engine/visitors/up")
-      .then((response) => {
-        if (!response.ok) throw new Error("Visitor counter unavailable");
-        return response.json();
-      })
-      .then((data) => {
-        if (visitorCount) visitorCount.textContent = Number(data.count).toLocaleString();
-      })
-      .catch(() => {
-        if (visitorCount) visitorCount.textContent = "—";
+  async function apiRequest(path, body) {
+    const session = await getSession();
+    if (!session || !session.access_token) throw new Error("Please sign in to continue.");
+    let response;
+    try {
+      response = await fetch(`${API_BASE_URL}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify(body),
       });
+    } catch (error) {
+      throw new Error(`Could not reach the JobSearch API at ${API_BASE_URL}. Configure JOBSEARCH_API_URL for this deployment.`);
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || payload.error || `Request failed (${response.status})`);
+    return payload;
+  }
+  async function parseQuery(query) { return apiRequest("/api/parse-query", { query }); }
+  async function runSearch(filters) { return apiRequest("/api/scrape/run", { filters, sites: filters.sites, results_wanted: 50 }); }
+
+  async function getSavedJobs() {
+    const { data, error } = await supabase.from("saved_jobs").select("id,user_id,job_reference,job_title,scraped_at,job_tags,saved_at").order("saved_at", { ascending: false });
+    if (error) throw error;
+    return data || [];
+  }
+  async function saveJobs(jobs) {
+    const user = await getUser();
+    if (!user) throw new Error("Please sign in to save jobs.");
+    const rows = jobs.map((job) => ({
+      user_id: user.id,
+      job_reference: String(job.canonical_job_id || job.job_reference || job.job_url || job.job_title || job.title || "").slice(0, 1000),
+      job_title: String(job.job_title || job.title || "Untitled").slice(0, 500),
+      scraped_at: job.scraped_at || new Date().toISOString().slice(0, 10),
+      job_tags: Array.isArray(job.job_tags) ? job.job_tags.map(String) : [],
+      canonical_job_id: job.canonical_job_id || null,
+    }));
+    if (rows.some((row) => !row.job_reference)) throw new Error("A saved job is missing its reference.");
+    const { error } = await supabase.from("saved_jobs").upsert(rows, { onConflict: "user_id,job_reference" });
+    if (error) throw error;
+  }
+  async function removeSavedJob(id) {
+    const { error } = await supabase.from("saved_jobs").delete().eq("id", id);
+    if (error) throw error;
+  }
+
+  // PDF contract: the only per-job values written are title, scrape date, tags.
+  function exportSavedJobsPdf(jobs) {
+    const JsPDF = global.jspdf && global.jspdf.jsPDF;
+    if (!JsPDF) throw new Error("PDF library failed to load.");
+    const doc = new JsPDF({ orientation: "portrait", unit: "pt", format: "a4" });
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const left = 42;
+    let y = 48;
+    doc.setFontSize(15);
+    doc.text("Saved Singapore Jobs", left, y);
+    y += 30;
+    (jobs || []).forEach((job) => {
+      if (y > pageHeight - 90) { doc.addPage(); y = 48; }
+      const title = String(job.job_title || "Untitled");
+      const date = String(job.scraped_at || "").slice(0, 10);
+      const tags = Array.isArray(job.job_tags) ? job.job_tags.join(", ") : String(job.job_tags || "");
+      doc.setFontSize(10);
+      doc.text(doc.splitTextToSize(`Job title: ${title}`, 510), left, y); y += 18;
+      doc.text(doc.splitTextToSize(`Date of scrape: ${date}`, 510), left, y); y += 18;
+      doc.text(doc.splitTextToSize(`Job tags: ${tags}`, 510), left, y); y += 26;
+    });
+    doc.save("singapore-saved-jobs.pdf");
+  }
+
+  async function listSchedules() {
+    const { data, error } = await supabase.from("scrape_schedules").select("id,user_id,country,filters,frequency,preferred_run_window,next_run_at,is_active,created_at").order("created_at", { ascending: false });
+    if (error) throw error;
+    return data || [];
+  }
+  async function createSchedule(filters, frequency, runWindow) {
+    const user = await getUser();
+    if (!user) throw new Error("Please sign in to create a schedule.");
+    if (!["daily", "weekly"].includes(frequency)) throw new Error("Choose daily or weekly cadence.");
+    const { data, error } = await supabase.from("scrape_schedules").insert({ user_id: user.id, country: "Singapore", filters: { ...filters, country: "Singapore" }, frequency, preferred_run_window: runWindow || "09:00" }).select().single();
+    if (error) throw error;
+    return data;
+  }
+  async function updateSchedule(id, values) {
+    const { error } = await supabase.from("scrape_schedules").update(values).eq("id", id);
+    if (error) throw error;
+  }
+  async function deleteSchedule(id) {
+    const { error } = await supabase.from("scrape_schedules").delete().eq("id", id);
+    if (error) throw error;
+  }
+
+  async function renderNav(activePage) {
+    const nav = document.getElementById("topnav");
+    if (!nav) return null;
+    const user = await getUser();
+    const account = user
+      ? `Hello, <strong>${escapeHtml(user.username)}</strong> | <a href="#" id="navAuthBtn">Sign out</a>`
+      : `<a href="login.html">Sign up / Log in</a>`;
+    const link = (href, label, key) => `<a class="navlink${activePage === key ? " active" : ""}" href="${href}">${label}</a>`;
+    nav.innerHTML = `<div class="inner"><div class="yt-top"><a class="yt-logo" href="index.html">Besttop<span class="yt-logo-box">Careers</span></a><span class="yt-tagline">Singapore Job Search</span><span class="yt-account">${account} | <a href="contact.html">Help</a></span></div><div class="yt-tabs">${link("index.html", "Search", "index")}${link("personal.html", "My Saved Jobs", "personal")}${link("scheduled.html", "Scheduled Searches", "scheduled")}</div></div>`;
+    const authButton = document.getElementById("navAuthBtn");
+    if (authButton) authButton.addEventListener("click", (event) => { event.preventDefault(); logout(); });
     return user;
   }
-
   function goToLogin(redirectTo) {
     const target = redirectTo || (location.pathname.split("/").pop() || "index.html") + location.search;
     location.href = "login.html?redirect=" + encodeURIComponent(target);
   }
 
-  function escapeHtml(str) {
-    return String(str == null ? "" : str).replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-    }[c]));
+  function normalizeResult(job) {
+    return {
+      ...job,
+      id: job.canonical_job_id || job.id || job.job_url || `${job.job_title || job.title || "job"}-${job.site || ""}`,
+      job_title: job.job_title || job.title || "Untitled",
+      title: job.job_title || job.title || "Untitled",
+      scraped_at: job.scraped_at || new Date().toISOString().slice(0, 10),
+      job_tags: Array.isArray(job.job_tags) ? job.job_tags : [],
+    };
+  }
+  function renderJobCards(container, jobs, onSave) {
+    const list = (jobs || []).map(normalizeResult);
+    if (!list.length) { container.innerHTML = '<div class="empty">No jobs found. Try adjusting the plain-English search.</div>'; return; }
+    container.innerHTML = list.map((job, index) => `<article class="job"><div class="body"><h3>${escapeHtml(job.job_title)}</h3><div class="company">${escapeHtml(job.location || "Singapore")}${job.site ? ` · ${escapeHtml(job.site)}` : ""}</div><div class="tags">${job.job_tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>${job.job_url ? `<p class="hint"><a href="${escapeHtml(job.job_url)}" target="_blank" rel="noopener noreferrer">View listing</a></p>` : ""}</div><button type="button" class="saveJobBtn" data-index="${index}">Save job</button></article>`).join("");
+    container.querySelectorAll(".saveJobBtn").forEach((button) => button.addEventListener("click", async () => {
+      button.disabled = true;
+      try { await onSave(list[Number(button.dataset.index)]); button.textContent = "Saved"; }
+      catch (error) { alert(`Could not save job: ${error.message}`); button.disabled = false; }
+    }));
+  }
+  function renderFilterPreview(container, filters, onRefine) {
+    const f = filters || {};
+    const suggestions = f.refinement_suggestions || [];
+    const chips = ["Senior", "Permanent", "Contract", "Entry level"].map((label) => `<button type="button" class="refineChip" data-refinement="${escapeHtml(label)}">${escapeHtml(label)}</button>`).join("");
+    container.innerHTML = `<h2>Interpreted search</h2><p><strong>Search term:</strong> ${escapeHtml(f.search_term || "jobs")}</p><p><strong>Location:</strong> Singapore (locked)</p><p><strong>Work mode:</strong> ${escapeHtml((f.work_mode || []).join(", ") || "Any")}</p><p><strong>Minimum salary:</strong> ${f.min_salary == null ? "Not specified" : `${escapeHtml(f.min_salary)} ${escapeHtml(f.salary_period || "monthly")} (undisclosed salary listings are retained)`}</p><p><strong>Exclude:</strong> ${escapeHtml((f.exclude_terms || []).join(", ") || "None inferred")}</p>${f.notice ? `<p class="hint" role="status">${escapeHtml(f.notice)}</p>` : ""}${f.keyword_derived_fallback ? `<p class="hint">Showing a keyword-derived preview because the translator was unavailable.</p>` : ""}${suggestions.length ? `<p class="hint">Optional refinements: ${suggestions.map(escapeHtml).join(" · ")}</p>` : ""}<div class="refinement-chips" aria-label="Quick refinements">${chips}</div>`;
+    container.querySelectorAll(".refineChip").forEach((button) => button.addEventListener("click", () => onRefine(button.dataset.refinement)));
+  }
+
+  async function initSearchPage() {
+    const user = await renderNav("index");
+    const input = document.getElementById("searchInput");
+    const preview = document.getElementById("filterPreview");
+    const results = document.getElementById("results");
+    const status = document.getElementById("searchStatus");
+    const runButton = document.getElementById("runSearchBtn");
+    const authHint = document.getElementById("authHint");
+    const saveHint = document.getElementById("saveHint");
+    let parsed = null;
+    let timer;
+    let jobs = [];
+    if (!user) authHint.hidden = false;
+    function setStatus(message) { status.textContent = message || ""; status.hidden = !message; }
+    async function translate() {
+      if (!user || !input.value.trim()) { preview.hidden = true; parsed = null; return; }
+      try {
+        parsed = await parseQuery(input.value.trim());
+        renderFilterPreview(preview, parsed, (refinement) => {
+          input.value = `${input.value.trim()} ${refinement}`.trim();
+          translate();
+        });
+        preview.hidden = false;
+      } catch (error) { setStatus(error.message); }
+    }
+    input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(translate, 400); });
+    runButton.addEventListener("click", async () => {
+      if (!user) { goToLogin(); return; }
+      if (!input.value.trim()) { setStatus("Describe the role or skills you are looking for."); return; }
+      runButton.disabled = true;
+      setStatus("Searching Singapore job boards…");
+      try {
+        if (!parsed) parsed = await parseQuery(input.value.trim());
+        parsed.country = "Singapore";
+        const response = await runSearch(parsed);
+        jobs = (response.jobs || []).map(normalizeResult);
+        renderJobCards(results, jobs, (job) => saveJobs([job]));
+        setStatus(`${jobs.length} listing(s) returned from Singapore sources.${response.status === "partial" ? " Some boards were unavailable." : ""}`);
+        if (saveHint) saveHint.hidden = false;
+      } catch (error) { setStatus(error.message); }
+      finally { runButton.disabled = false; }
+    });
+    if (!user) { runButton.addEventListener("click", () => goToLogin()); }
+  }
+
+  async function initPersonalPage() {
+    const user = await renderNav("personal");
+    const results = document.getElementById("savedJobs");
+    const count = document.getElementById("savedCount");
+    const selectedExport = document.getElementById("exportSelectedBtn");
+    const allExport = document.getElementById("exportAllBtn");
+    const removeSelected = document.getElementById("removeSelectedBtn");
+    const selectAll = document.getElementById("selectAll");
+    const selectedCount = document.getElementById("selectedCount");
+    const authHint = document.getElementById("authHint");
+    const state = { jobs: [], selected: new Set() };
+    if (!user) { authHint.hidden = false; return; }
+    const emailStatus = document.getElementById("emailStatus");
+    const emailInput = document.getElementById("contactEmailInput");
+    const emailButton = document.getElementById("saveEmailBtn");
+    if (emailButton) {
+      try { const current = await getEmailStatus(); emailStatus.textContent = current && current.current ? `Confirmed email: ${current.current}` : ""; if (current && current.current) emailInput.value = current.current; } catch (_) { /* account settings are optional */ }
+      emailButton.addEventListener("click", async () => { try { await updateContactEmail(emailInput.value.trim()); emailStatus.textContent = "Confirmation link sent. Check your inbox."; } catch (error) { emailStatus.textContent = error.message; } });
+    }
+    async function refresh() {
+      state.jobs = await getSavedJobs();
+      state.selected.clear();
+      render();
+    }
+    function render() {
+      count.textContent = state.jobs.length;
+      if (!state.jobs.length) results.innerHTML = '<div class="empty">No saved jobs yet. Search for Singapore roles and save listings.</div>';
+      else results.innerHTML = state.jobs.map((job) => `<article class="job"><input class="savedCheck" type="checkbox" data-id="${escapeHtml(job.id)}" ${state.selected.has(job.id) ? "checked" : ""} aria-label="Select ${escapeHtml(job.job_title)}"/><div class="body"><h3>${escapeHtml(job.job_title)}</h3><p class="company">Date of scrape: ${escapeHtml(String(job.scraped_at || "").slice(0, 10))}</p><div class="tags">${(job.job_tags || []).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div></div><button type="button" class="danger removeSaved" data-id="${escapeHtml(job.id)}">Remove</button></article>`).join("");
+      results.querySelectorAll(".savedCheck").forEach((checkbox) => checkbox.addEventListener("change", () => { if (checkbox.checked) state.selected.add(checkbox.dataset.id); else state.selected.delete(checkbox.dataset.id); updateActions(); }));
+      results.querySelectorAll(".removeSaved").forEach((button) => button.addEventListener("click", async () => { await removeSavedJob(button.dataset.id); await refresh(); }));
+      updateActions();
+    }
+    function updateActions() {
+      const selected = state.jobs.filter((job) => state.selected.has(job.id));
+      selectedCount.textContent = `${selected.length} selected`;
+      selectedExport.disabled = selected.length === 0;
+      allExport.disabled = state.jobs.length === 0;
+      removeSelected.disabled = selected.length === 0;
+      selectAll.checked = state.jobs.length > 0 && selected.length === state.jobs.length;
+    }
+    selectAll.addEventListener("change", () => { state.jobs.forEach((job) => selectAll.checked ? state.selected.add(job.id) : state.selected.delete(job.id)); render(); });
+    selectedExport.addEventListener("click", () => exportSavedJobsPdf(state.jobs.filter((job) => state.selected.has(job.id))));
+    allExport.addEventListener("click", () => exportSavedJobsPdf(state.jobs));
+    removeSelected.addEventListener("click", async () => { const ids = [...state.selected]; for (const id of ids) await removeSavedJob(id); await refresh(); });
+    try { await refresh(); } catch (error) { results.innerHTML = `<div class="empty">Could not load saved jobs: ${escapeHtml(error.message)}</div>`; }
+  }
+
+  async function initScheduledPage() {
+    const user = await renderNav("scheduled");
+    const authHint = document.getElementById("authHint");
+    const createCard = document.getElementById("createCard");
+    const scheduleList = document.getElementById("scheduleList");
+    const input = document.getElementById("scheduleQuery");
+    const preview = document.getElementById("schedulePreview");
+    const message = document.getElementById("scheduleMessage");
+    const frequency = document.getElementById("frequencyInput");
+    const runWindow = document.getElementById("runWindowInput");
+    let parsed = null;
+    let timer;
+    if (!user) { authHint.hidden = false; return; }
+    createCard.hidden = false;
+    async function refresh() {
+      const schedules = await listSchedules();
+      if (!schedules.length) { scheduleList.innerHTML = '<p class="hint">No schedules yet.</p>'; return; }
+      scheduleList.innerHTML = schedules.map((schedule) => `<article class="job"><div class="body"><h3>${escapeHtml(schedule.filters.search_term || "Job search")} <span class="tag">${escapeHtml(schedule.frequency)}</span> <span class="tag">Singapore</span></h3><p class="company">Run window: ${escapeHtml(schedule.preferred_run_window || "09:00")} · ${schedule.is_active ? "Active" : "Paused"}</p></div><button class="toggleSchedule" type="button" data-id="${escapeHtml(schedule.id)}" data-active="${schedule.is_active}">${schedule.is_active ? "Pause" : "Resume"}</button><button class="danger deleteSchedule" type="button" data-id="${escapeHtml(schedule.id)}">Delete</button></article>`).join("");
+      scheduleList.querySelectorAll(".toggleSchedule").forEach((button) => button.addEventListener("click", async () => { await updateSchedule(button.dataset.id, { is_active: button.dataset.active !== "true" }); await refresh(); }));
+      scheduleList.querySelectorAll(".deleteSchedule").forEach((button) => button.addEventListener("click", async () => { if (confirm("Delete this schedule?")) { await deleteSchedule(button.dataset.id); await refresh(); } }));
+    }
+    input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(async () => { if (!input.value.trim()) { preview.hidden = true; return; } try { parsed = await parseQuery(input.value.trim()); renderFilterPreview(preview, parsed, (value) => { input.value += ` ${value}`; input.dispatchEvent(new Event("input")); }); preview.hidden = false; } catch (error) { message.textContent = error.message; } }, 400); });
+    document.getElementById("createScheduleBtn").addEventListener("click", async () => {
+      message.textContent = "";
+      try {
+        if (!input.value.trim()) throw new Error("Describe the role or skills for this schedule.");
+        if (!parsed) parsed = await parseQuery(input.value.trim());
+        parsed.country = "Singapore";
+        await createSchedule(parsed, frequency.value, runWindow.value);
+        message.textContent = "Singapore schedule created.";
+        input.value = ""; preview.hidden = true; parsed = null;
+        await refresh();
+      } catch (error) { message.textContent = error.message; }
+    });
+    try { await refresh(); } catch (error) { scheduleList.innerHTML = `<p class="hint">Could not load schedules: ${escapeHtml(error.message)}</p>`; }
   }
 
   global.JobSpyApp = {
-    supabase, getUser, signUp, signIn, logout, goToLogin,
+    supabase, getSession, getUser, signUp, signIn, logout, goToLogin,
     PASSWORD_RULES, checkPasswordRules, validateNewPassword,
-    getEmailStatus, updateContactEmail, requestPasswordReset, updatePassword,
-    getSavedJobs, saveJobs, removeSavedJob,
-    createSearchRun, getSearchRun, listSearchRuns, getSearchResults, pollSearchRun,
-    createScheduledSearch, listScheduledSearches, setScheduledSearchActive,
-    deleteScheduledSearch, getScheduledSearchResults,
-    dispatchScrape,
-    parseBooleanQuery, buildPredicate, toScraperTerm,
-    exportJobsToPdf, renderNav, escapeHtml,
+    requestPasswordReset, updatePassword, getEmailStatus, updateContactEmail,
+    parseQuery, runSearch, getSavedJobs, saveJobs, removeSavedJob, exportSavedJobsPdf,
+    listSchedules, createSchedule, updateSchedule, deleteSchedule,
+    renderNav, escapeHtml, normalizeResult, renderJobCards, renderFilterPreview,
+    initSearchPage, initPersonalPage, initScheduledPage,
   };
 })(window);
