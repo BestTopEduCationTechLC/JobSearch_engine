@@ -29,12 +29,13 @@
     <button type="button" id="exportAllBtn" disabled>Export all to PDF</button>
     <button type="button" class="danger" id="removeSelectedBtn" disabled>Remove selected</button>
   </div>
-  <p class="hint">PDF exports contain only Job title, Date of scrape, and Job tags. Salary, descriptions, URLs, company details, and internal IDs are never included.</p>
+  <p class="hint">PDF exports include Job title, Date of scrape, Job tags, and a clickable link to the original job listing. Salary, descriptions, company details, and internal IDs are omitted.</p>
   <section id="savedJobs" aria-live="polite"></section>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="assets/app.js"></script>
+<script src="assets/saved-job-links.js"></script>
 <script>window.JobSearchPersonalReady = window.JobSpyApp.initPersonalPage().catch((error) => { const results = document.getElementById("savedJobs"); results.textContent = error.message; });</script>
 </body>
 </html>
